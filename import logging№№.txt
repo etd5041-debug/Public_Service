@@ -1,0 +1,133 @@
+import logging
+import asyncio
+from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove, KeyboardButton, ReplyKeyboardMarkup, InputMediaPhoto)
+from telegram.ext import (ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters, CallbackQueryHandler, ConversationHandler)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+ASK_DESCRIPTION, ASK_PHOTO, ASK_LOCATION, SET_DONATION, UPDATE_DONATION, SET_WORKER_PAYMENT = range(6)
+
+ADMIN_ID = 5051761049
+
+pending_issues = []
+approved_issues = []
+volunteer_issues = []
+completed_issues = []
+issue_counter = 1
+
+def get_main_menu():
+    keyboard = [
+        [InlineKeyboardButton("➕ Асуудал нэмэх", callback_data="add_issue")],
+        [InlineKeyboardButton("💰 Хандив хэрэгтэй", callback_data="donation_needed")],
+        [InlineKeyboardButton("🙋 Ажилтан хэрэгтэй", callback_data="volunteer_needed")],
+        [InlineKeyboardButton("✅ Гүйцэтгэсэн", callback_data="completed_issues")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "🤝 <b>Нийгмийн Хамтын Бот</b> 🤝\n\n"
+        "Энд та нийгмийн сайн сайхны төлөө асуудал нэмэх, хандив өгөх, сайн дурын ажил хийх боломжтой!\n\n"
+        "Хийхийг хүссэн зүйлээ сонгоно уу."
+    )
+    if update.message:
+        await update.message.reply_html(text, reply_markup=get_main_menu())
+    elif update.callback_query:
+        await update.callback_query.message.edit_text(text, reply_markup=get_main_menu(), parse_mode='HTML')
+
+async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data == "add_issue":
+        await query.message.reply_text("📝 Асуудлын тайлбарыг бичнэ үү:", reply_markup=ReplyKeyboardRemove())
+        return ASK_DESCRIPTION
+    elif data == "donation_needed":
+        text = "💰 Хандив хүлээж буй асуудлууд:\n\n"
+        for issue in approved_issues:
+            collected = issue.get('donated', 0)
+            goal = issue.get('donation_goal', 0)
+            text += f"#{issue['id']}: {issue['description']}\nЦугларсан: {collected} / {goal}₮\n\n"
+        await query.message.edit_text(text or "Одоогоор асуудал алга.", reply_markup=get_main_menu())
+    elif data == "volunteer_needed":
+        text = "🙋 Ажилтан хэрэгтэй асуудлууд:\n\n"
+        for issue in volunteer_issues:
+            text += f"#{issue['id']}: {issue['description']}\nТөлбөр: {issue.get('payment', 'Тодорхойгүй')}₮\n\n"
+        await query.message.edit_text(text or "Одоогоор асуудал алга.", reply_markup=get_main_menu())
+    elif data == "completed_issues":
+        text = "✅ Гүйцэтгэсэн асуудлууд:\n\n"
+        for issue in completed_issues:
+            text += f"#{issue['id']}: {issue['description']}\n\n"
+        await query.message.edit_text(text or "Одоогоор гүйцэтгэсэн асуудал алга.", reply_markup=get_main_menu())
+    return ConversationHandler.END
+
+async def ask_description(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['description'] = update.message.text
+    keyboard = [[KeyboardButton("Зураг алгасах")]]
+    await update.message.reply_text("🖼 Зураг илгээнэ үү эсвэл 'Зураг алгасах' гэж бичнэ үү:", reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True))
+    return ASK_PHOTO
+
+async def ask_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.text and update.message.text.lower().startswith("зураг"):
+        context.user_data['photo'] = None
+    elif update.message.photo:
+        context.user_data['photo'] = update.message.photo[-1].file_id
+    else:
+        await update.message.reply_text("Зураг буруу байна. Дахин илгээнэ үү:")
+        return ASK_PHOTO
+
+    keyboard = [[KeyboardButton("Байршил алгасах")]]
+    await update.message.reply_text("📍 Байршил илгээнэ үү эсвэл 'Байршил алгасах' гэж бичнэ үү:", reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True))
+    return ASK_LOCATION
+
+async def ask_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global issue_counter
+    location = update.message.location
+    context.user_data['location'] = location
+
+    issue = {
+        "id": issue_counter,
+        "user_id": update.message.from_user.id,
+        "description": context.user_data['description'],
+        "photo": context.user_data.get('photo'),
+        "location": location,
+        "donated": 0
+    }
+    issue_counter += 1
+    pending_issues.append(issue)
+
+    await update.message.reply_text("✅ Асуудал амжилттай илгээгдлээ. Админ баталгаажуулсны дараа нийтлэгдэнэ.", reply_markup=ReplyKeyboardRemove())
+
+    await context.bot.send_message(chat_id=ADMIN_ID, text=f"🆕 Шинэ асуудал ирлээ: #{issue['id']}\n{issue['description']}\nБатлахын тулд /approve_{issue['id']} командыг ашиглана уу.")
+    if issue['photo']:
+        await context.bot.send_photo(chat_id=ADMIN_ID, photo=issue['photo'])
+    return ConversationHandler.END
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🚫 Үйлдэл цуцлагдлаа.", reply_markup=ReplyKeyboardRemove())
+    return ConversationHandler.END
+
+def main():
+    app = ApplicationBuilder().token("7995239943:AAGAsLCL5XxbyCvAJntohJPr5f-ZbNYHwlE").build()
+
+    conv_handler = ConversationHandler(
+        entry_points=[CallbackQueryHandler(menu_handler, pattern="add_issue")],
+        states={
+            ASK_DESCRIPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, ask_description)],
+            ASK_PHOTO: [MessageHandler(filters.PHOTO | filters.TEXT, ask_photo)],
+            ASK_LOCATION: [MessageHandler(filters.LOCATION | filters.TEXT, ask_location)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(menu_handler))
+    app.add_handler(conv_handler)
+
+    print("Bot is running...")
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
